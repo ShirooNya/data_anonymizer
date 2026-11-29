@@ -1,0 +1,48 @@
+services:
+  # 1. Реляционная база данных
+  postgres:
+    image: postgres:15-alpine
+    container_name: anonymizer_postgres
+    restart: always
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB}
+    ports:
+      - "${POSTGRES_PORT}:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  # 2. Кэш и Rate Limiting
+  redis:
+    image: redis:7-alpine
+    container_name: anonymizer_redis
+    restart: always
+    ports:
+      - "${REDIS_PORT}:6379"
+    volumes:
+      - redis_data:/data
+
+  # 3. Брокер сообщений для фоновых задач
+  rabbitmq:
+    image: rabbitmq:3-management-alpine
+    container_name: anonymizer_rabbitmq
+    restart: always
+    environment:
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASS}
+    ports:
+      - "${RABBITMQ_PORT}:5672"       # Порт для отправки сообщений из кода
+      - "${RABBITMQ_UI_PORT}:15672"  # Веб-панель управления в браузере
+    volumes:
+      - rabbitmq_data:/var/lib/rabbitmq
+
+volumes:
+  postgres_data:
+  redis_data:
+  rabbitmq_data:
