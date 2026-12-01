@@ -1,0 +1,80 @@
+import pytest
+from src.engine.masker import DataMasker
+
+
+@pytest.fixture
+def masker():
+    return DataMasker(mask_char="*")
+
+
+# --- 1. ТЕСТЫ ДЛЯ EMAIL ---
+@pytest.mark.parametrize(
+    "input_text, expected",
+    [
+        ("Пиши на artem@gmail.com", "Пиши на a***@gmail.com"),
+        ("Короткая почта a@vk.team.", "Короткая почта ***@vk.team."),
+        ("Две буквы ab@yandex.ru!", "Две буквы ***@yandex.ru!"),
+        ("Невалидная fake@domain не трогается", "Невалидная fake@domain не трогается"),
+    ],
+)
+def test_mask_emails(masker, input_text, expected):
+    assert masker.mask_text(input_text) == expected
+
+
+# --- 2. ТЕСТЫ ДЛЯ ТЕЛЕФОНОВ ---
+@pytest.mark.parametrize(
+    "input_text, expected",
+    [
+        ("Тел: +7 (999) 123-45-67", "Тел: +7 (999) ***-**-67"),
+        ("Слитно 89051112233 79051112233 ок", "Слитно 8905*****33 7905*****33 ок"),
+        ("Через дефис 8-999-123-45-67", "Через дефис 8-999-***-**-67"),
+        ("Номер заказа 89991234567890", "Номер заказа 89991234567890"),
+    ],
+)
+def test_mask_phones(masker, input_text, expected):
+    assert masker.mask_text(input_text) == expected
+
+
+# --- 3. ТЕСТЫ ДЛЯ БАНКОВСКИХ КАРТ (ЛУН) ---
+@pytest.mark.parametrize(
+    "input_text, expected",
+    [
+        ("Карта 4111-1111-1111-1111", "Карта 4111-****-****-1111"),
+        ("Карта 4111 1111 1111 1111", "Карта 4111 **** **** 1111"),
+        ("Артикул 4111-1111-1111-1112", "Артикул 4111-1111-1111-1112"),
+        ("Артикул 4111111111111111", "Артикул 4111********1111"),
+    ],
+)
+def test_mask_cards(masker, input_text, expected):
+    assert masker.mask_text(input_text) == expected
+
+
+# --- 4. ТЕСТЫ ДЛЯ СНИЛС ---
+@pytest.mark.parametrize(
+    "input_text, expected",
+    [
+        ("СНИЛС: 112-233-445 95", "СНИЛС: ***-***-*** 95"),
+        ("Фейк: 112-233-445 99", "Фейк: 112-233-445 99"),
+        ("Маленький: 001-001-998 00", "Маленький: 001-001-998 00"),
+        ("Слитно: 11223344595", "Слитно: *********95"),
+    ],
+)
+def test_mask_snils(masker, input_text, expected):
+    assert masker.mask_text(input_text) == expected
+
+
+# --- 5. ГРАНИЧНЫЕ СЛУЧАИ И КОМБО ---
+def test_empty_and_plain_text(masker):
+    assert masker.mask_text("") == ""
+    assert masker.mask_text("Просто обычный текст без данных 12345.") == "Просто обычный текст без данных 12345."
+
+
+def test_custom_mask_char():
+    custom_masker = DataMasker(mask_char="#")
+    assert custom_masker.mask_text("artem@gmail.com") == "a###@gmail.com"
+
+
+def test_multiple_entities_in_one_text(masker):
+    text = "Иван, почта ivan@mail.ru, тел +7 (999) 123-45-67, карта 4111-1111-1111-1111, СНИЛС 112-233-445 95."
+    expected = "Иван, почта i***@mail.ru, тел +7 (999) ***-**-67, карта 4111-****-****-1111, СНИЛС ***-***-*** 95."
+    assert masker.mask_text(text) == expected
