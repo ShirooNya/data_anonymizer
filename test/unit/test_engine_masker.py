@@ -7,7 +7,6 @@ def masker():
     return DataMasker(mask_char="*")
 
 
-# --- 1. ТЕСТЫ ДЛЯ EMAIL ---
 @pytest.mark.parametrize(
     "input_text, expected",
     [
@@ -21,7 +20,6 @@ def test_mask_emails(masker, input_text, expected):
     assert masker.mask_text(input_text) == expected
 
 
-# --- 2. ТЕСТЫ ДЛЯ ТЕЛЕФОНОВ ---
 @pytest.mark.parametrize(
     "input_text, expected",
     [
@@ -35,7 +33,6 @@ def test_mask_phones(masker, input_text, expected):
     assert masker.mask_text(input_text) == expected
 
 
-# --- 3. ТЕСТЫ ДЛЯ БАНКОВСКИХ КАРТ (ЛУН) ---
 @pytest.mark.parametrize(
     "input_text, expected",
     [
@@ -49,7 +46,6 @@ def test_mask_cards(masker, input_text, expected):
     assert masker.mask_text(input_text) == expected
 
 
-# --- 4. ТЕСТЫ ДЛЯ СНИЛС ---
 @pytest.mark.parametrize(
     "input_text, expected",
     [
@@ -63,7 +59,30 @@ def test_mask_snils(masker, input_text, expected):
     assert masker.mask_text(input_text) == expected
 
 
-# --- 5. ГРАНИЧНЫЕ СЛУЧАИ И КОМБО ---
+@pytest.mark.parametrize(
+    "input_text, expected",
+    [
+        ("Паспорт: 4510 123456 выдан", "Паспорт: **** ****** выдан"),
+        ("Серия и номер 45 10 123456.", "Серия и номер ** ** ******."),
+        ("Заказ 4510123456 оплачен", "Заказ 4510123456 оплачен"),
+    ],
+)
+def test_mask_passport(masker, input_text, expected):
+    assert masker.mask_text(input_text) == expected
+
+
+@pytest.mark.parametrize(
+    "input_text, expected",
+    [
+        ("Клиент Иван Иванов оплатил счёт", "Клиент И. И. оплатил счёт"),
+        ("Получатель: Петров Сергей Алексеевич.", "Получатель: П. С. А.."),
+        ("Обычное предложение с Заглавной буквы", "Обычное предложение с Заглавной буквы"),
+    ],
+)
+def test_mask_names(masker, input_text, expected):
+    assert masker.mask_text(input_text) == expected
+
+
 def test_empty_and_plain_text(masker):
     assert masker.mask_text("") == ""
     assert masker.mask_text("Просто обычный текст без данных 12345.") == "Просто обычный текст без данных 12345."
