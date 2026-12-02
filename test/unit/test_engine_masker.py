@@ -1,9 +1,12 @@
+import hashlib
 import pytest
+
 from src.engine.masker import DataMasker
+from src.engine.patterns import EntityType, MaskingStrategy
 
 
 @pytest.fixture
-def masker():
+def masker() -> DataMasker:
     return DataMasker(mask_char="*")
 
 
@@ -17,7 +20,7 @@ def masker():
     ],
 )
 def test_mask_emails(masker, input_text, expected):
-    assert masker.mask_text(input_text) == expected
+    assert masker.mask_text(input_text).masked_text == expected
 
 
 @pytest.mark.parametrize(
@@ -30,7 +33,7 @@ def test_mask_emails(masker, input_text, expected):
     ],
 )
 def test_mask_phones(masker, input_text, expected):
-    assert masker.mask_text(input_text) == expected
+    assert masker.mask_text(input_text).masked_text == expected
 
 
 @pytest.mark.parametrize(
@@ -43,7 +46,7 @@ def test_mask_phones(masker, input_text, expected):
     ],
 )
 def test_mask_cards(masker, input_text, expected):
-    assert masker.mask_text(input_text) == expected
+    assert masker.mask_text(input_text).masked_text == expected
 
 
 @pytest.mark.parametrize(
@@ -56,7 +59,7 @@ def test_mask_cards(masker, input_text, expected):
     ],
 )
 def test_mask_snils(masker, input_text, expected):
-    assert masker.mask_text(input_text) == expected
+    assert masker.mask_text(input_text).masked_text == expected
 
 
 @pytest.mark.parametrize(
@@ -68,7 +71,7 @@ def test_mask_snils(masker, input_text, expected):
     ],
 )
 def test_mask_passport(masker, input_text, expected):
-    assert masker.mask_text(input_text) == expected
+    assert masker.mask_text(input_text).masked_text == expected
 
 
 @pytest.mark.parametrize(
@@ -80,20 +83,59 @@ def test_mask_passport(masker, input_text, expected):
     ],
 )
 def test_mask_names(masker, input_text, expected):
-    assert masker.mask_text(input_text) == expected
+    assert masker.mask_text(input_text).masked_text == expected
 
 
 def test_empty_and_plain_text(masker):
-    assert masker.mask_text("") == ""
-    assert masker.mask_text("Просто обычный текст без данных 12345.") == "Просто обычный текст без данных 12345."
+    assert masker.mask_text("").masked_text == ""
+    assert (
+        masker.mask_text("Просто обычный текст без данных 12345.").masked_text
+        == "Просто обычный текст без данных 12345."
+    )
 
 
 def test_custom_mask_char():
     custom_masker = DataMasker(mask_char="#")
-    assert custom_masker.mask_text("artem@gmail.com") == "a###@gmail.com"
+    assert custom_masker.mask_text("artem@gmail.com").masked_text == "a###@gmail.com"
 
 
 def test_multiple_entities_in_one_text(masker):
-    text = "Иван, почта ivan@mail.ru, тел +7 (999) 123-45-67, карта 4111-1111-1111-1111, СНИЛС 112-233-445 95."
-    expected = "Иван, почта i***@mail.ru, тел +7 (999) ***-**-67, карта 4111-****-****-1111, СНИЛС ***-***-*** 95."
-    assert masker.mask_text(text) == expected
+    text = (
+        "Иван, почта ivan@mail.ru, тел +7 (999) 123-45-67, "
+        "карта 4111-1111-1111-1111, СНИЛС 112-233-445 95."
+    )
+    expected = (
+        "Иван, почта i***@mail.ru, тел +7 (999) ***-**-67, "
+        "карта 4111-****-****-1111, СНИЛС ***-***-*** 95."
+    )
+    assert masker.mask_text(text).masked_text == expected
+
+
+def test_full_strategy():
+    masker = DataMasker(strategy=MaskingStrategy.FULL)
+    res = masker.mask_text("Почта artem@gmail.com, тел +7 (999) 123-45-67")
+    assert res.masked_text == "Почта [REDACTED_EMAIL], тел [REDACTED_PHONE]"
+    assert len(res.entities) == 2
+
+
+def test_hash_strategy():
+    masker = DataMasker(strategy=MaskingStrategy.HASH)
+    email = "artem@gmail.com"
+    expected_hash = hashlib.sha256(email.encode()).hexdigest()
+
+    res = masker.mask_text(f"Почта {email}")
+    assert res.masked_text == f"Почта {expected_hash}"
+
+
+def test_metadata_indices(masker):
+    text = "Клиент Иван Иванов, почта artem@gmail.com"
+    res = masker.mask_text(text)
+
+    assert len(res.entities) == 2
+    name_entity, email_entity = res.entities
+
+    assert name_entity.entity_type == EntityType.NAME
+    assert text[name_entity.start_index : name_entity.end_index] == "Иван Иванов"
+
+    assert email_entity.entity_type == EntityType.EMAIL
+    assert text[email_entity.start_index : email_entity.end_index] == "artem@gmail.com"
