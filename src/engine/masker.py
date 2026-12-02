@@ -1,199 +1,106 @@
-import re
+import hashlib
+from dataclasses import dataclass
+
+from src.engine.detector import DetectedEntity, EntityDetector
+from src.engine.patterns import DEFAULT_RULES, EntityType, MaskingRuleConfig, MaskingStrategy
+
+
+@dataclass(frozen=True)
+class MaskedEntityResult:
+    entity_type: EntityType
+    start_index: int
+    end_index: int
+    replacement: str
+
+
+@dataclass(frozen=True)
+class MaskingResult:
+    masked_text: str
+    entities: list[MaskedEntityResult]
 
 
 class DataMasker:
-    def __init__(self, mask_char: str = "*"):
+    def __init__(
+        self,
+        mask_char: str = "*",
+        strategy: MaskingStrategy = MaskingStrategy.PARTIAL,
+        rules: tuple[MaskingRuleConfig, ...] = DEFAULT_RULES,
+    ):
         self.mask_char = mask_char
+        self.strategy = strategy
+        self.detector = EntityDetector(rules=rules)
 
-        # 1. Email
-        self.email_pattern = re.compile(
-            r"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}"
-        )
+    def mask_text(self, text: str) -> MaskingResult:
+        detected = self.detector.detect(text)
+        if not detected:
+            return MaskingResult(masked_text=text, entities=[])
 
-        # 2. Банковские карты (16 цифр)
-        self.card_pattern = re.compile(
-            r"(?<!\d)(?:\d{4}[\s\-]?){3}\d{4}(?!\d)"
-        )
+        replacements = [self._apply_strategy(entity) for entity in detected]
 
-        # 3. СНИЛС (форматы: 112-233-445 95, 112-233-445-95, 112 233 445 95)
-        self.snils_pattern = re.compile(
-            r"(?<!\d)\d{3}[\s\-]?\d{3}[\s\-]?\d{3}[\s\-]?\d{2}(?!\d)"
-        )
+        # Заменяем с конца к началу, чтобы не сдвигать индексы предыдущих сущностей
+        masked = text
+        for entity, replacement in zip(reversed(detected), reversed(replacements)):
+            masked = masked[: entity.start] + replacement + masked[entity.end :]
 
-        # 4. Телефоны РФ/СНГ
-        self.phone_pattern = re.compile(
-            r"(?<!\d)(?:\+7|8|7)[\s\-]?\(?\d{3}\)?[\s\-]?\d{3}[\s\-]?\d{2}[\s\-]?\d{2}(?!\d)"
-        )
+        entities_meta = [
+            MaskedEntityResult(
+                entity_type=entity.entity_type,
+                start_index=entity.start,
+                end_index=entity.end,
+                replacement=replacement,
+            )
+            for entity, replacement in zip(detected, replacements)
+        ]
 
-        # 5. Паспорт РФ (форматы: 4510 123456 или 45 10 123456)
-        self.passport_pattern = re.compile(
-            r"(?<!\d)\d{2}\s?\d{2}\s+\d{6}(?!\d)"
-        )
+        return MaskingResult(masked_text=masked, entities=entities_meta)
 
-        # 6. ФИО (2 или 3 слова с заглавной кириллической буквы подряд)
-        self.name_pattern = re.compile(
-            r"\b[А-ЯЁ][а-яё]{1,}\s+[А-ЯЁ][а-яё]{1,}(?:\s+[А-ЯЁ][а-яё]{1,})?\b"
-        )
+    def _apply_strategy(self, entity: DetectedEntity) -> str:
+        if self.strategy == MaskingStrategy.FULL:
+            return f"[REDACTED_{entity.entity_type.value}]"
 
-        # Слова, которые могут случайно замаскироваться вместе с именем
-        # (костыль, чтобы не тратить много времени и ресурсов, в прод - Natasha или spaCy)
-        self.name_stop_words = {
-            "клиент", "пользователь", "получатель", "отправитель",
-            "заказчик", "сотрудник", "менеджер", "пациент",
-            "привет", "здравствуйте", "уважаемый", "уважаемая",
-            "гражданин", "гражданка",
-        }
+        if self.strategy == MaskingStrategy.HASH:
+            return hashlib.sha256(entity.value.encode("utf-8")).hexdigest()
 
+        return self._partial_mask(entity)
 
-    @staticmethod
-    def _is_valid_luhn(digits: str) -> bool:
-        total = 0
-        for index, char in enumerate(reversed(digits)):
-            num = int(char)
-            if index % 2 == 1:
-                num *= 2
-                if num > 9:
-                    num -= 9
-            total += num
-        return total % 10 == 0
+    def _partial_mask(self, entity: DetectedEntity) -> str:
+        value = entity.value
+        et = entity.entity_type
 
-    @staticmethod
-    def _is_valid_snils(digits: str) -> bool:
-        """
-        Проверяет 11 цифр СНИЛС по алгоритму ПФР.
-        """
-        if len(digits) != 11:
-            return False
+        if et == EntityType.EMAIL:
+            local_part, domain = value.split("@", maxsplit=1)
+            # Фиксированная длина маски исключает утечку длины локальной части
+            masked_local = (
+                self.mask_char * 3
+                if len(local_part) <= 2
+                else f"{local_part[0]}{self.mask_char * 3}"
+            )
+            return f"{masked_local}@{domain}"
 
-        # Номера до 001-001-998 включительно не имеют контрольной суммы (отсекаем нули/фейки)
-        if int(digits[:9]) <= 1001998:
-            return False
+        if et == EntityType.PHONE:
+            return self._mask_digits_range(value, start_digit=4, end_digit=8)
 
-        # Умножаем первые 9 цифр на веса 9, 8, 7, ..., 1
-        total = sum(int(digits[i]) * (9 - i) for i in range(9))
+        if et == EntityType.CREDIT_CARD:
+            return self._mask_digits_range(value, start_digit=4, end_digit=11)
 
-        if total > 101:
-            total %= 101
-        expected_checksum = 0 if total in (100, 101) else total
+        if et == EntityType.SNILS:
+            return self._mask_digits_range(value, start_digit=0, end_digit=8)
 
-        actual_checksum = int(digits[9:])
-        return expected_checksum == actual_checksum
+        if et == EntityType.PASSPORT:
+            return "".join(self.mask_char if ch.isdigit() else ch for ch in value)
 
-    def _mask_email_match(self, match: re.Match) -> str:
-        email = match.group(0)
-        local_part, domain = email.split("@")
+        if et == EntityType.NAME:
+            return " ".join(f"{word[0]}." for word in value.split())
 
-        if len(local_part) <= 2:
-            masked_local = self.mask_char * 3
-        else:
-            masked_local = local_part[0] + (self.mask_char * 3)
+        return self.mask_char * len(value)
 
-        return f"{masked_local}@{domain}"
-
-    def _mask_phone_match(self, match: re.Match) -> str:
-        phone = match.group(0)
-        result = []
-        digit_index = 0
-
-        for char in phone:
-            if char.isdigit():
-                if 4 <= digit_index <= 8:
-                    result.append(self.mask_char)
-                else:
-                    result.append(char)
-                digit_index += 1
+    def _mask_digits_range(self, value: str, start_digit: int, end_digit: int) -> str:
+        result: list[str] = []
+        digit_idx = 0
+        for ch in value:
+            if ch.isdigit():
+                result.append(self.mask_char if start_digit <= digit_idx <= end_digit else ch)
+                digit_idx += 1
             else:
-                result.append(char)
-
+                result.append(ch)
         return "".join(result)
-
-    def _mask_card_match(self, match: re.Match) -> str:
-        card = match.group(0)
-        digits_only = "".join(char for char in card if char.isdigit())
-
-        if not self._is_valid_luhn(digits_only):
-            return card
-
-        result = []
-        digit_index = 0
-        for char in card:
-            if char.isdigit():
-                if 4 <= digit_index <= 11:
-                    result.append(self.mask_char)
-                else:
-                    result.append(char)
-                digit_index += 1
-            else:
-                result.append(char)
-
-        return "".join(result)
-
-    def _mask_snils_match(self, match: re.Match) -> str:
-        snils = match.group(0)
-        digits_only = "".join(char for char in snils if char.isdigit())
-
-        if not self._is_valid_snils(digits_only):
-            return snils
-
-        # Скрываем первые 9 цифр, оставляем последние 2 (контрольное число) и разделители
-        result = []
-        digit_index = 0
-        for char in snils:
-            if char.isdigit():
-                if digit_index < 9:
-                    result.append(self.mask_char)
-                else:
-                    result.append(char)
-                digit_index += 1
-            else:
-                result.append(char)
-
-        return "".join(result)
-
-
-    def _mask_passport_match(self, match: re.Match) -> str:
-        passport = match.group(0)
-        return "".join(
-            self.mask_char if char.isdigit() else char
-            for char in passport
-        )
-
-
-    def _mask_name_match(self, match: re.Match) -> str:
-        words = match.group(0).split()
-
-        if words[0].lower() in self.name_stop_words:
-            prefix = words[0]
-            name_words = words[1:]
-
-            if len(name_words) < 2:
-                return match.group(0)
-
-            masked_name = " ".join(f"{word[0]}." for word in name_words)
-            return f"{prefix} {masked_name}"
-
-        return " ".join(f"{word[0]}." for word in words)
-
-
-    def mask_text(self, text: str) -> str:
-        text = self.email_pattern.sub(self._mask_email_match, text)
-        text = self.card_pattern.sub(self._mask_card_match, text)
-        text = self.snils_pattern.sub(self._mask_snils_match, text)
-        text = self.phone_pattern.sub(self._mask_phone_match, text)
-        text = self.passport_pattern.sub(self._mask_passport_match, text)
-        text = self.name_pattern.sub(self._mask_name_match, text)
-        return text
-
-
-if __name__ == "__main__":
-    masker = DataMasker(mask_char="*")
-
-    sample_text = (
-        "СНИЛС клиента: 11223344595 (валидный), "
-        "а вот фейк: 11223344599 (не должен скрыться). "
-        "Карта: 4111-1111-1111-1111, почта: artem@gmail.com, тел: 79991234567. "
-        "Обычное предложение с Заглавной Буквы"
-    )
-
-    print("ДО:\n", sample_text)
-    print("\nПОСЛЕ:\n", masker.mask_text(sample_text))
