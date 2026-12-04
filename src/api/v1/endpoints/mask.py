@@ -1,7 +1,9 @@
 import time
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Depends
+from sqlalchemy.ext.asyncio import AsyncSession
 
+from src.db.session import get_db
 from src.engine.masker import DataMasker, MaskedEntityResult
 from src.schemas.mask import (
     BatchMaskItemResponse,
@@ -11,6 +13,7 @@ from src.schemas.mask import (
     MaskRequest,
     MaskResponse,
 )
+from src.services.rule_service import RuleService
 
 router = APIRouter(prefix="/mask", tags=["Masking"])
 
@@ -33,10 +36,18 @@ def _serialize_entities(
 
 
 @router.post("/text", response_model=MaskResponse)
-def mask_text_endpoint(request: MaskRequest) -> MaskResponse:
+async def mask_text_endpoint(
+    request: MaskRequest,
+    db: AsyncSession = Depends(get_db),
+) -> MaskResponse:
     start_time = time.perf_counter()
 
-    masker = DataMasker(mask_char=request.mask_char, strategy=request.strategy)
+    rules = await RuleService(db).get_active_engine_rules()
+    masker = DataMasker(
+        mask_char=request.mask_char,
+        strategy=request.strategy,
+        rules=rules,
+    )
     result = masker.mask_text(request.text)
 
     elapsed_ms = round((time.perf_counter() - start_time) * 1000, 3)
@@ -50,10 +61,18 @@ def mask_text_endpoint(request: MaskRequest) -> MaskResponse:
 
 
 @router.post("/batch", response_model=BatchMaskResponse)
-def mask_batch_endpoint(request: BatchMaskRequest) -> BatchMaskResponse:
+async def mask_batch_endpoint(
+    request: BatchMaskRequest,
+    db: AsyncSession = Depends(get_db),
+) -> BatchMaskResponse:
     start_time = time.perf_counter()
 
-    masker = DataMasker(mask_char=request.mask_char, strategy=request.strategy)
+    rules = await RuleService(db).get_active_engine_rules()
+    masker = DataMasker(
+        mask_char=request.mask_char,
+        strategy=request.strategy,
+        rules=rules,
+    )
     results: list[BatchMaskItemResponse] = []
     total_entities = 0
 
