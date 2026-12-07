@@ -1,0 +1,16 @@
+.git/
+.gitignore
+.venv/
+venv/
+ENV/
+.idea/
+.pytest_cache/
+__pycache__/
+*.py[cod]
+.env
+storage/
+tests/
+test/
+.coverage
+htmlcov/
+README.md

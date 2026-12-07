@@ -31,14 +31,23 @@ class EntityDetector:
     def __init__(self, rules: tuple[MaskingRuleConfig, ...] = DEFAULT_RULES):
         self.rules = rules
 
-    def detect(self, text: str) -> list[DetectedEntity]:
+    def detect(
+        self,
+        text: str,
+        entity_types: set[EntityType] | frozenset[EntityType] | None = None,
+    ) -> list[DetectedEntity]:
         candidates: list[DetectedEntity] = []
 
         for rule in self.rules:
+            if entity_types is not None and rule.entity_type not in entity_types:
+                continue
+
             validator = _VALIDATORS.get(rule.validator)
 
             for match in rule.pattern.finditer(text):
                 start, end = match.start(), match.end()
+                if start == end:
+                    continue
                 value = match.group(0)
 
                 if rule.entity_type == EntityType.NAME:

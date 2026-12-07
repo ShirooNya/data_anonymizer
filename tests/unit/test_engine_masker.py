@@ -1,8 +1,10 @@
 import hashlib
+import re
+
 import pytest
 
 from src.engine.masker import DataMasker
-from src.engine.patterns import EntityType, MaskingStrategy
+from src.engine.patterns import EntityType, MaskingRuleConfig, MaskingStrategy, ValidatorType
 
 
 @pytest.fixture
@@ -116,6 +118,7 @@ def test_full_strategy():
     res = masker.mask_text("Почта artem@gmail.com, тел +7 (999) 123-45-67")
     assert res.masked_text == "Почта [REDACTED_EMAIL], тел [REDACTED_PHONE]"
     assert len(res.entities) == 2
+    assert all(e.strategy == MaskingStrategy.FULL for e in res.entities)
 
 
 def test_hash_strategy():
@@ -125,6 +128,7 @@ def test_hash_strategy():
 
     res = masker.mask_text(f"Почта {email}")
     assert res.masked_text == f"Почта {expected_hash}"
+    assert res.entities[0].strategy == MaskingStrategy.HASH
 
 
 def test_metadata_indices(masker):
@@ -139,3 +143,84 @@ def test_metadata_indices(masker):
 
     assert email_entity.entity_type == EntityType.EMAIL
     assert text[email_entity.start_index : email_entity.end_index] == "artem@gmail.com"
+
+
+def test_per_rule_strategy_and_mask_char_respected():
+    rules = (
+        MaskingRuleConfig(
+            name="email-hash",
+            entity_type=EntityType.EMAIL,
+            pattern=re.compile(r"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}"),
+            priority=100,
+            strategy=MaskingStrategy.HASH,
+        ),
+        MaskingRuleConfig(
+            name="phone-full",
+            entity_type=EntityType.PHONE,
+            pattern=re.compile(r"\+7\d{10}"),
+            priority=90,
+            strategy=MaskingStrategy.FULL,
+        ),
+        MaskingRuleConfig(
+            name="token-partial",
+            entity_type=EntityType.CUSTOM,
+            pattern=re.compile(r"TOK-\d{4}"),
+            priority=80,
+            strategy=MaskingStrategy.PARTIAL,
+            mask_char="#",
+        ),
+    )
+    email = "a@b.ru"
+    expected_hash = hashlib.sha256(email.encode()).hexdigest()
+    res = DataMasker(rules=rules).mask_text(f"{email} +79991234567 TOK-9876")
+
+    assert res.masked_text == f"{expected_hash} [REDACTED_PHONE] ########"
+    assert [e.strategy for e in res.entities] == [
+        MaskingStrategy.HASH,
+        MaskingStrategy.FULL,
+        MaskingStrategy.PARTIAL,
+    ]
+
+
+def test_request_level_override_beats_rule_settings():
+    rules = (
+        MaskingRuleConfig(
+            name="email-full",
+            entity_type=EntityType.EMAIL,
+            pattern=re.compile(r"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}"),
+            priority=100,
+            strategy=MaskingStrategy.FULL,
+            mask_char="X",
+        ),
+    )
+    res = DataMasker(
+        strategy=MaskingStrategy.PARTIAL,
+        mask_char="#",
+        rules=rules,
+    ).mask_text("artem@gmail.com")
+    assert res.masked_text == "a###@gmail.com"
+    assert res.entities[0].strategy == MaskingStrategy.PARTIAL
+
+
+def test_custom_email_rule_without_at_does_not_crash():
+    rule = MaskingRuleConfig(
+        name="bad-email",
+        entity_type=EntityType.EMAIL,
+        pattern=re.compile(r"user_[a-z]+"),
+        priority=10,
+        mask_char="*",
+    )
+    res = DataMasker(rules=(rule,)).mask_text("id=user_test")
+    assert res.masked_text == "id=*********"
+
+
+def test_15_digit_amex_partial_mask_keeps_first_and_last_four():
+    rule = MaskingRuleConfig(
+        name="amex",
+        entity_type=EntityType.CREDIT_CARD,
+        pattern=re.compile(r"\b\d{15}\b"),
+        priority=90,
+        validator=ValidatorType.LUHN,
+    )
+    res = DataMasker(rules=(rule,)).mask_text("378282246310005")
+    assert res.masked_text == "3782*******0005"
