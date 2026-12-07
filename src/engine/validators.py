@@ -1,6 +1,7 @@
 def is_valid_luhn(value: str) -> bool:
     digits = [int(ch) for ch in value if ch.isdigit()]
-    if len(digits) < 13:
+    # ISO/IEC 7812 ограничивает длину PAN диапазоном 13..19 цифр
+    if not (13 <= len(digits) <= 19):
         return False
 
     total = 0

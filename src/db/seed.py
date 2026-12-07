@@ -4,22 +4,13 @@ from sqlalchemy.dialects.postgresql import insert
 
 from src.db.models.rule import MaskingRule
 from src.db.session import async_session_factory
-from src.engine.patterns import DEFAULT_RULES, EntityType
-
-_RULE_NAMES: dict[EntityType, str] = {
-    EntityType.EMAIL: "Email (default)",
-    EntityType.CREDIT_CARD: "Bank Card PAN (default)",
-    EntityType.SNILS: "SNILS (default)",
-    EntityType.PHONE: "Phone RU (default)",
-    EntityType.PASSPORT: "Passport RF (default)",
-    EntityType.NAME: "Full Name RU (default)",
-}
+from src.engine.patterns import DEFAULT_RULES
 
 
 async def seed_default_rules() -> None:
     rows = [
         {
-            "name": _RULE_NAMES.get(rule.entity_type, f"{rule.entity_type.value} (default)"),
+            "name": rule.name or f"{rule.entity_type.value} (default)",
             "entity_type": rule.entity_type,
             "pattern": rule.pattern.pattern,
             "validator_type": rule.validator,

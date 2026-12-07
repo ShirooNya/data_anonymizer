@@ -12,6 +12,7 @@ class MaskedEntitySchema(BaseModel):
     start_index: int
     end_index: int
     replacement: str
+    strategy: MaskingStrategy
 
 
 class MaskRequest(BaseModel):
@@ -21,8 +22,21 @@ class MaskRequest(BaseModel):
             "Клиент Иван Иванов, тел +7 (999) 123-45-67, почта artem@gmail.com"
         ],
     )
-    strategy: MaskingStrategy = Field(default=MaskingStrategy.PARTIAL)
-    mask_char: str = Field(default="*", min_length=1, max_length=1)
+    strategy: MaskingStrategy | None = Field(
+        default=None,
+        description="Переопределяет стратегию маскирования для всех правил; null — используется стратегия правила.",
+    )
+    mask_char: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=1,
+        description="Переопределяет символ маскирования; null — используется символ правила.",
+    )
+    entity_types: list[EntityType] | None = Field(
+        default=None,
+        min_length=1,
+        description="Ограничивает обработку указанными типами сущностей.",
+    )
     return_metadata: bool = Field(default=True)
 
 
@@ -45,8 +59,21 @@ class BatchMaskRequest(BaseModel):
             ]
         ],
     )
-    strategy: MaskingStrategy = Field(default=MaskingStrategy.PARTIAL)
-    mask_char: str = Field(default="*", min_length=1, max_length=1)
+    strategy: MaskingStrategy | None = Field(
+        default=None,
+        description="Переопределяет стратегию маскирования для всех правил; null — используется стратегия правила.",
+    )
+    mask_char: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=1,
+        description="Переопределяет символ маскирования; null — используется символ правила.",
+    )
+    entity_types: list[EntityType] | None = Field(
+        default=None,
+        min_length=1,
+        description="Ограничивает обработку указанными типами сущностей.",
+    )
     return_metadata: bool = Field(default=True)
 
 

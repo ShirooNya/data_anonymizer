@@ -1,0 +1,224 @@
+import os
+import uuid
+from collections.abc import AsyncIterator
+from datetime import datetime, timezone
+from types import SimpleNamespace
+
+os.environ.setdefault("POSTGRES_USER", "test_user")
+os.environ.setdefault("POSTGRES_PASSWORD", "test_password")
+os.environ.setdefault("POSTGRES_DB", "test_db")
+
+import httpx
+import pytest
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.sql.elements import TextClause
+
+from src.db.models.rule import MaskingRule
+from src.db.session import get_db
+from src.engine.loader import rule_cache
+from src.engine.patterns import DEFAULT_RULES, MaskingStrategy, ValidatorType
+from src.main import app
+
+
+class _FakePgError(Exception):
+    def __init__(self, sqlstate: str, message: str):
+        super().__init__(message)
+        self.sqlstate = sqlstate
+
+
+class _FakeScalarsResult:
+    def __init__(self, items: list[MaskingRule]):
+        self._items = items
+
+    def all(self) -> list[MaskingRule]:
+        return list(self._items)
+
+
+class _FakeExecuteResult:
+    def __init__(self, items: list[MaskingRule] | None = None):
+        self._items = items or []
+
+    def scalars(self) -> _FakeScalarsResult:
+        return _FakeScalarsResult(self._items)
+
+
+class InMemoryRuleSession:
+    def __init__(
+        self,
+        initial_rules: list[MaskingRule] | None = None,
+        *,
+        fail_queries: bool = False,
+        fail_commit_sqlstate: str | None = None,
+    ):
+        self.rules: dict[uuid.UUID, MaskingRule] = {
+            r.id: r for r in (initial_rules or [])
+        }
+        self.fail_queries = fail_queries
+        self.fail_commit_sqlstate = fail_commit_sqlstate
+        self.query_count = 0
+        self._pending_add: list[MaskingRule] = []
+        self._pending_delete: list[MaskingRule] = []
+        self._snapshot: dict[uuid.UUID, dict[str, object]] = {}
+        self._capture_snapshot()
+
+    def _capture_snapshot(self) -> None:
+        self._snapshot = {
+            rid: {
+                "name": r.name,
+                "entity_type": r.entity_type,
+                "pattern": r.pattern,
+                "validator_type": r.validator_type,
+                "strategy": r.strategy,
+                "mask_char": r.mask_char,
+                "priority": r.priority,
+                "is_active": r.is_active,
+            }
+            for rid, r in self.rules.items()
+        }
+
+    async def execute(self, stmt):
+        self.query_count += 1
+        if self.fail_queries:
+            raise ConnectionRefusedError("Simulated database outage")
+        if isinstance(stmt, TextClause):
+            return SimpleNamespace(scalar=lambda: 1)
+
+        active_only = "is_active IS true" in str(stmt)
+        rows = [
+            r for r in self.rules.values() if (not active_only or r.is_active)
+        ]
+        rows.sort(key=lambda r: (-r.priority, r.name))
+        return _FakeExecuteResult(rows)
+
+    async def get(self, model, ident: uuid.UUID) -> MaskingRule | None:
+        if self.fail_queries:
+            raise ConnectionRefusedError("Simulated database outage")
+        return self.rules.get(ident)
+
+    def add(self, obj: MaskingRule) -> None:
+        now = datetime.now(timezone.utc)
+        if obj.id is None:
+            obj.id = uuid.uuid4()
+        if obj.validator_type is None:
+            obj.validator_type = ValidatorType.NONE
+        if obj.strategy is None:
+            obj.strategy = MaskingStrategy.PARTIAL
+        if obj.mask_char is None:
+            obj.mask_char = "*"
+        if obj.priority is None:
+            obj.priority = 0
+        if obj.is_active is None:
+            obj.is_active = True
+        if obj.created_at is None:
+            obj.created_at = now
+        obj.updated_at = now
+        self._pending_add.append(obj)
+
+    async def delete(self, obj: MaskingRule) -> None:
+        self._pending_delete.append(obj)
+
+    async def commit(self) -> None:
+        if self.fail_commit_sqlstate is not None:
+            raise IntegrityError(
+                "COMMIT",
+                {},
+                _FakePgError(self.fail_commit_sqlstate, "simulated constraint error"),
+            )
+
+        candidate_rules = dict(self.rules)
+        for obj in self._pending_delete:
+            candidate_rules.pop(obj.id, None)
+        for obj in self._pending_add:
+            candidate_rules[obj.id] = obj
+
+        seen_names: set[str] = set()
+        for rule in candidate_rules.values():
+            if rule.name in seen_names:
+                raise IntegrityError(
+                    "UNIQUE",
+                    {},
+                    _FakePgError("23505", f"duplicate key value: {rule.name}"),
+                )
+            seen_names.add(rule.name)
+
+        now = datetime.now(timezone.utc)
+        for rule in candidate_rules.values():
+            rule.updated_at = now
+
+        self.rules = candidate_rules
+        self._pending_add.clear()
+        self._pending_delete.clear()
+        self._capture_snapshot()
+
+    async def refresh(self, obj: MaskingRule) -> None:
+        return None
+
+    async def rollback(self) -> None:
+        self._pending_add.clear()
+        self._pending_delete.clear()
+        for rid, state in self._snapshot.items():
+            if rid in self.rules:
+                for field, value in state.items():
+                    setattr(self.rules[rid], field, value)
+
+
+def build_default_db_rules() -> list[MaskingRule]:
+    now = datetime.now(timezone.utc)
+    return [
+        MaskingRule(
+            id=uuid.uuid4(),
+            name=rule.name,
+            entity_type=rule.entity_type,
+            pattern=rule.pattern.pattern,
+            validator_type=rule.validator,
+            strategy=rule.strategy,
+            mask_char=rule.mask_char,
+            priority=rule.priority,
+            is_active=True,
+            created_at=now,
+            updated_at=now,
+        )
+        for rule in DEFAULT_RULES
+    ]
+
+
+@pytest.fixture(autouse=True)
+def reset_rule_cache():
+    rule_cache.invalidate()
+    yield
+    rule_cache.invalidate()
+
+
+@pytest.fixture
+def fake_db() -> InMemoryRuleSession:
+    return InMemoryRuleSession(build_default_db_rules())
+
+
+@pytest.fixture
+async def api_client(fake_db: InMemoryRuleSession) -> AsyncIterator[httpx.AsyncClient]:
+    async def _override_get_db():
+        yield fake_db
+
+    app.dependency_overrides[get_db] = _override_get_db
+    transport = httpx.ASGITransport(app=app)
+    try:
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            yield client
+    finally:
+        app.dependency_overrides.clear()
+
+
+@pytest.fixture
+async def degraded_api_client() -> AsyncIterator[httpx.AsyncClient]:
+    down_db = InMemoryRuleSession(fail_queries=True)
+
+    async def _override_get_db():
+        yield down_db
+
+    app.dependency_overrides[get_db] = _override_get_db
+    transport = httpx.ASGITransport(app=app)
+    try:
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            yield client
+    finally:
+        app.dependency_overrides.clear()

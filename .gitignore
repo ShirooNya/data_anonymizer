@@ -2,6 +2,10 @@
 venv/
 ENV/
 .idea/
+.pytest_cache/
 __pycache__/
 *.py[cod]
+.coverage
+htmlcov/
 .env
+storage/
