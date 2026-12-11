@@ -38,6 +38,10 @@ class MaskRequest(BaseModel):
         description="Ограничивает обработку указанными типами сущностей.",
     )
     return_metadata: bool = Field(default=True)
+    use_cache: bool = Field(
+        default=True,
+        description="Использовать кэш ответов Redis; false принудительно обходит кэш (X-Cache: BYPASS).",
+    )
 
 
 class MaskResponse(BaseModel):
@@ -45,6 +49,7 @@ class MaskResponse(BaseModel):
     detected_entities_count: int
     entities: list[MaskedEntitySchema] | None = None
     processing_time_ms: float
+    cached: bool = False
 
 
 class BatchMaskRequest(BaseModel):
@@ -75,6 +80,10 @@ class BatchMaskRequest(BaseModel):
         description="Ограничивает обработку указанными типами сущностей.",
     )
     return_metadata: bool = Field(default=True)
+    use_cache: bool = Field(
+        default=True,
+        description="Использовать кэш ответов Redis; false принудительно обходит кэш (X-Cache: BYPASS).",
+    )
 
 
 class BatchMaskItemResponse(BaseModel):
@@ -87,3 +96,4 @@ class BatchMaskResponse(BaseModel):
     results: list[BatchMaskItemResponse]
     total_detected_entities: int
     processing_time_ms: float
+    cached: bool = False

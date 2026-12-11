@@ -19,6 +19,8 @@ _ALLOWED_EXTRA_FIELDS = frozenset({
     "reason",
     "detected_count",
     "batch_size",
+    "cache_status",
+    "cache_operation",
 })
 
 
