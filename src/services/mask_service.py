@@ -3,6 +3,12 @@ import time
 from dataclasses import dataclass
 from typing import Generic, TypeVar
 
+from src.cache.mask_cache import (
+    CacheStatus,
+    MaskResponseCache,
+    build_batch_cache_key,
+    build_mask_cache_key,
+)
 from src.core.config import settings
 from src.engine.loader import RuleSnapshot
 from src.engine.masker import DataMasker, MaskedEntityResult, MaskingResult
@@ -25,6 +31,7 @@ T = TypeVar("T", MaskResponse, BatchMaskResponse)
 class MaskOperationOutput(Generic[T]):
     payload: T
     rules_snapshot: RuleSnapshot
+    cache_status: CacheStatus = "BYPASS"
 
 
 def _serialize_entities(
@@ -57,14 +64,44 @@ class MaskService:
     def __init__(
         self,
         rule_service: RuleService,
+        response_cache: MaskResponseCache | None = None,
         thread_offload_char_threshold: int = settings.thread_offload_char_threshold,
     ):
         self.rule_service = rule_service
+        self.response_cache = response_cache
         self.thread_offload_char_threshold = thread_offload_char_threshold
+
+    def _can_use_cache(self, use_cache: bool, snapshot: RuleSnapshot) -> bool:
+        # Ответы на fallback-правилах не кэшируем, чтобы не закрепить устаревшее маскирование при сбое БД
+        return (
+            self.response_cache is not None
+            and self.response_cache.is_active
+            and use_cache
+            and snapshot.source != "fallback"
+        )
 
     async def mask_text(self, request: MaskRequest) -> MaskOperationOutput[MaskResponse]:
         start_time = time.perf_counter()
         snapshot = await self.rule_service.get_active_rule_snapshot()
+        can_use_cache = self._can_use_cache(request.use_cache, snapshot)
+        cache_key: str | None = None
+
+        if can_use_cache and self.response_cache is not None:
+            cache_key = build_mask_cache_key(request, snapshot.version)
+            cached_payload = await self.response_cache.get_text(cache_key)
+            if cached_payload is not None:
+                elapsed_ms = round((time.perf_counter() - start_time) * 1000, 3)
+                payload = cached_payload.model_copy(
+                    update={"cached": True, "processing_time_ms": elapsed_ms}
+                )
+                return MaskOperationOutput(
+                    payload=payload,
+                    rules_snapshot=snapshot,
+                    cache_status="HIT",
+                )
+        elif self.response_cache is not None:
+            self.response_cache.record_bypass()
+
         masker = DataMasker(
             mask_char=request.mask_char,
             strategy=request.strategy,
@@ -83,12 +120,42 @@ class MaskService:
             detected_entities_count=len(result.entities),
             entities=_serialize_entities(result.entities, request.return_metadata),
             processing_time_ms=elapsed_ms,
+            cached=False,
         )
-        return MaskOperationOutput(payload=payload, rules_snapshot=snapshot)
+
+        cache_status: CacheStatus = "BYPASS"
+        if can_use_cache and cache_key is not None and self.response_cache is not None:
+            await self.response_cache.set_text(cache_key, payload)
+            cache_status = "MISS"
+
+        return MaskOperationOutput(
+            payload=payload,
+            rules_snapshot=snapshot,
+            cache_status=cache_status,
+        )
 
     async def mask_batch(self, request: BatchMaskRequest) -> MaskOperationOutput[BatchMaskResponse]:
         start_time = time.perf_counter()
         snapshot = await self.rule_service.get_active_rule_snapshot()
+        can_use_cache = self._can_use_cache(request.use_cache, snapshot)
+        cache_key: str | None = None
+
+        if can_use_cache and self.response_cache is not None:
+            cache_key = build_batch_cache_key(request, snapshot.version)
+            cached_payload = await self.response_cache.get_batch(cache_key)
+            if cached_payload is not None:
+                elapsed_ms = round((time.perf_counter() - start_time) * 1000, 3)
+                payload = cached_payload.model_copy(
+                    update={"cached": True, "processing_time_ms": elapsed_ms}
+                )
+                return MaskOperationOutput(
+                    payload=payload,
+                    rules_snapshot=snapshot,
+                    cache_status="HIT",
+                )
+        elif self.response_cache is not None:
+            self.response_cache.record_bypass()
+
         masker = DataMasker(
             mask_char=request.mask_char,
             strategy=request.strategy,
@@ -121,5 +188,16 @@ class MaskService:
             results=results,
             total_detected_entities=total_entities,
             processing_time_ms=elapsed_ms,
+            cached=False,
         )
-        return MaskOperationOutput(payload=payload, rules_snapshot=snapshot)
+
+        cache_status: CacheStatus = "BYPASS"
+        if can_use_cache and cache_key is not None and self.response_cache is not None:
+            await self.response_cache.set_batch(cache_key, payload)
+            cache_status = "MISS"
+
+        return MaskOperationOutput(
+            payload=payload,
+            rules_snapshot=snapshot,
+            cache_status=cache_status,
+        )

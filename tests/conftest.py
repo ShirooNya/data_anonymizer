@@ -1,6 +1,7 @@
 import os
+import time
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from datetime import datetime, timezone
 from types import SimpleNamespace
 
@@ -10,9 +11,12 @@ os.environ.setdefault("POSTGRES_DB", "test_db")
 
 import httpx
 import pytest
+from redis.exceptions import ConnectionError as RedisConnectionError
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.sql.elements import TextClause
 
+from src.api.dependencies import get_mask_cache
+from src.cache.mask_cache import MaskResponseCache
 from src.db.models.rule import MaskingRule
 from src.db.session import get_db
 from src.engine.loader import rule_cache
@@ -182,6 +186,63 @@ def build_default_db_rules() -> list[MaskingRule]:
     ]
 
 
+class FakeRedis:
+    def __init__(
+        self,
+        *,
+        fail_operations: bool = False,
+        clock: Callable[[], float] = time.monotonic,
+    ):
+        self.fail_operations = fail_operations
+        self._clock = clock
+        self.store: dict[str, tuple[str, float | None]] = {}
+        self.last_ttl: dict[str, int | None] = {}
+        self.get_calls = 0
+        self.set_calls = 0
+        self.ping_calls = 0
+        self.closed = False
+
+    def _raise_if_failed(self) -> None:
+        if self.fail_operations:
+            raise RedisConnectionError("Simulated Redis outage")
+
+    async def get(self, name: str) -> str | None:
+        self.get_calls += 1
+        self._raise_if_failed()
+        entry = self.store.get(name)
+        if entry is None:
+            return None
+        value, expires_at = entry
+        if expires_at is not None and self._clock() >= expires_at:
+            self.store.pop(name, None)
+            return None
+        return value
+
+    async def set(self, name: str, value: str, ex: int | None = None) -> bool:
+        self.set_calls += 1
+        self._raise_if_failed()
+        expires_at = self._clock() + ex if ex is not None else None
+        self.store[name] = (value, expires_at)
+        self.last_ttl[name] = ex
+        return True
+
+    async def ping(self) -> bool:
+        self.ping_calls += 1
+        self._raise_if_failed()
+        return True
+
+    async def aclose(self) -> None:
+        self.closed = True
+
+    def keys(self) -> list[str]:
+        now = self._clock()
+        return [
+            key
+            for key, (_, expires_at) in list(self.store.items())
+            if expires_at is None or now < expires_at
+        ]
+
+
 @pytest.fixture(autouse=True)
 def reset_rule_cache():
     rule_cache.invalidate()
@@ -195,11 +256,25 @@ def fake_db() -> InMemoryRuleSession:
 
 
 @pytest.fixture
-async def api_client(fake_db: InMemoryRuleSession) -> AsyncIterator[httpx.AsyncClient]:
+def fake_redis() -> FakeRedis:
+    return FakeRedis()
+
+
+@pytest.fixture
+def fake_mask_cache(fake_redis: FakeRedis) -> MaskResponseCache:
+    return MaskResponseCache(client=fake_redis, ttl_seconds=300, enabled=True)
+
+
+@pytest.fixture
+async def api_client(
+    fake_db: InMemoryRuleSession,
+    fake_mask_cache: MaskResponseCache,
+) -> AsyncIterator[httpx.AsyncClient]:
     async def _override_get_db():
         yield fake_db
 
     app.dependency_overrides[get_db] = _override_get_db
+    app.dependency_overrides[get_mask_cache] = lambda: fake_mask_cache
     transport = httpx.ASGITransport(app=app)
     try:
         async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
@@ -209,13 +284,36 @@ async def api_client(fake_db: InMemoryRuleSession) -> AsyncIterator[httpx.AsyncC
 
 
 @pytest.fixture
-async def degraded_api_client() -> AsyncIterator[httpx.AsyncClient]:
+async def degraded_api_client(
+    fake_mask_cache: MaskResponseCache,
+) -> AsyncIterator[httpx.AsyncClient]:
     down_db = InMemoryRuleSession(fail_queries=True)
 
     async def _override_get_db():
         yield down_db
 
     app.dependency_overrides[get_db] = _override_get_db
+    app.dependency_overrides[get_mask_cache] = lambda: fake_mask_cache
+    transport = httpx.ASGITransport(app=app)
+    try:
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            yield client
+    finally:
+        app.dependency_overrides.clear()
+
+
+@pytest.fixture
+async def redis_down_api_client(
+    fake_db: InMemoryRuleSession,
+) -> AsyncIterator[httpx.AsyncClient]:
+    down_redis = FakeRedis(fail_operations=True)
+    down_cache = MaskResponseCache(client=down_redis, ttl_seconds=300, enabled=True)
+
+    async def _override_get_db():
+        yield fake_db
+
+    app.dependency_overrides[get_db] = _override_get_db
+    app.dependency_overrides[get_mask_cache] = lambda: down_cache
     transport = httpx.ASGITransport(app=app)
     try:
         async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:

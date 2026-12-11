@@ -21,6 +21,7 @@ async def mask_text_endpoint(
     output = await service.mask_text(request)
     response.headers["X-Rules-Source"] = output.rules_snapshot.source
     response.headers["X-Rules-Version"] = output.rules_snapshot.version
+    response.headers["X-Cache"] = output.cache_status
     return output.payload
 
 
@@ -33,4 +34,5 @@ async def mask_batch_endpoint(
     output = await service.mask_batch(request)
     response.headers["X-Rules-Source"] = output.rules_snapshot.source
     response.headers["X-Rules-Version"] = output.rules_snapshot.version
+    response.headers["X-Cache"] = output.cache_status
     return output.payload
