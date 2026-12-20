@@ -1,3 +1,5 @@
+from collections import Counter
+import math
 import os
 import time
 import uuid
@@ -15,13 +17,15 @@ from redis.exceptions import ConnectionError as RedisConnectionError
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.sql.elements import TextClause
 
-from src.api.dependencies import get_mask_cache
+from src.api.dependencies import get_mask_cache, get_stats_repository
 from src.cache.mask_cache import MaskResponseCache
 from src.db.models.rule import MaskingRule
 from src.db.session import get_db
 from src.engine.loader import rule_cache
 from src.engine.patterns import DEFAULT_RULES, MaskingStrategy, ValidatorType
 from src.main import app
+from src.repositories.stats_repository import MaskingEventCreate, build_stats_response
+from src.schemas.stats import StatsResponse
 
 
 class _FakePgError(Exception):
@@ -265,16 +269,113 @@ def fake_mask_cache(fake_redis: FakeRedis) -> MaskResponseCache:
     return MaskResponseCache(client=fake_redis, ttl_seconds=300, enabled=True)
 
 
+def _percentile_cont(values: list[float], percentile: float) -> float:
+    if not values:
+        return 0.0
+    ordered = sorted(values)
+    if len(ordered) == 1:
+        return ordered[0]
+    pos = percentile * (len(ordered) - 1)
+    lo = math.floor(pos)
+    hi = math.ceil(pos)
+    return ordered[lo] + (ordered[hi] - ordered[lo]) * (pos - lo)
+
+
+class InMemoryStatsRepository:
+    def __init__(
+        self,
+        *,
+        fail_writes: bool = False,
+        fail_reads: bool = False,
+    ):
+        self.events: list[MaskingEventCreate] = []
+        self.fail_writes = fail_writes
+        self.fail_reads = fail_reads
+
+    async def record_event(self, event: MaskingEventCreate) -> None:
+        if self.fail_writes:
+            raise ConnectionRefusedError("Simulated database outage on stats write")
+        ts = event.created_at or datetime.now(timezone.utc)
+        if ts.tzinfo is None:
+            ts = ts.replace(tzinfo=timezone.utc)
+        else:
+            ts = ts.astimezone(timezone.utc)
+        stored = MaskingEventCreate(
+            request_id=event.request_id,
+            operation_type=event.operation_type,
+            batch_size=event.batch_size,
+            total_entities=event.total_entities,
+            entity_counts=dict(event.entity_counts),
+            cache_status=event.cache_status,
+            rules_source=event.rules_source,
+            rules_version=event.rules_version,
+            processing_time_ms=event.processing_time_ms,
+            created_at=ts,
+        )
+        self.events.append(stored)
+
+    async def get_stats(
+        self,
+        from_dt: datetime | None = None,
+        to_dt: datetime | None = None,
+    ) -> StatsResponse:
+        if self.fail_reads:
+            raise ConnectionRefusedError("Simulated database outage on stats read")
+
+        filtered = [
+            e
+            for e in self.events
+            if e.created_at is not None
+            and (from_dt is None or e.created_at >= from_dt)
+            and (to_dt is None or e.created_at <= to_dt)
+        ]
+
+        total_requests = len(filtered)
+        total_texts = sum(e.batch_size for e in filtered)
+        total_entities = sum(e.total_entities for e in filtered)
+        cache_hits = sum(1 for e in filtered if e.cache_status == "HIT")
+        cache_misses = sum(1 for e in filtered if e.cache_status == "MISS")
+        cache_bypasses = sum(1 for e in filtered if e.cache_status == "BYPASS")
+
+        latencies = [e.processing_time_ms for e in filtered]
+        avg_latency = (sum(latencies) / total_requests) if total_requests > 0 else 0.0
+        p95_latency = _percentile_cont(latencies, 0.95)
+
+        counts: Counter[str] = Counter()
+        for event in filtered:
+            counts.update(event.entity_counts)
+        entities_by_type = dict(sorted(counts.items(), key=lambda item: (-item[1], item[0])))
+
+        return build_stats_response(
+            total_requests=total_requests,
+            total_texts_processed=total_texts,
+            total_entities_detected=total_entities,
+            entities_by_type=entities_by_type,
+            cache_hits=cache_hits,
+            cache_misses=cache_misses,
+            cache_bypasses=cache_bypasses,
+            avg_latency_ms=avg_latency,
+            p95_latency_ms=p95_latency,
+        )
+
+
+@pytest.fixture
+def fake_stats_repo() -> InMemoryStatsRepository:
+    return InMemoryStatsRepository()
+
+
 @pytest.fixture
 async def api_client(
     fake_db: InMemoryRuleSession,
     fake_mask_cache: MaskResponseCache,
+    fake_stats_repo: InMemoryStatsRepository,
 ) -> AsyncIterator[httpx.AsyncClient]:
     async def _override_get_db():
         yield fake_db
 
     app.dependency_overrides[get_db] = _override_get_db
     app.dependency_overrides[get_mask_cache] = lambda: fake_mask_cache
+    app.dependency_overrides[get_stats_repository] = lambda: fake_stats_repo
     transport = httpx.ASGITransport(app=app)
     try:
         async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
@@ -288,12 +389,14 @@ async def degraded_api_client(
     fake_mask_cache: MaskResponseCache,
 ) -> AsyncIterator[httpx.AsyncClient]:
     down_db = InMemoryRuleSession(fail_queries=True)
+    down_stats_repo = InMemoryStatsRepository(fail_writes=True, fail_reads=True)
 
     async def _override_get_db():
         yield down_db
 
     app.dependency_overrides[get_db] = _override_get_db
     app.dependency_overrides[get_mask_cache] = lambda: fake_mask_cache
+    app.dependency_overrides[get_stats_repository] = lambda: down_stats_repo
     transport = httpx.ASGITransport(app=app)
     try:
         async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
@@ -305,6 +408,7 @@ async def degraded_api_client(
 @pytest.fixture
 async def redis_down_api_client(
     fake_db: InMemoryRuleSession,
+    fake_stats_repo: InMemoryStatsRepository,
 ) -> AsyncIterator[httpx.AsyncClient]:
     down_redis = FakeRedis(fail_operations=True)
     down_cache = MaskResponseCache(client=down_redis, ttl_seconds=300, enabled=True)
@@ -314,6 +418,7 @@ async def redis_down_api_client(
 
     app.dependency_overrides[get_db] = _override_get_db
     app.dependency_overrides[get_mask_cache] = lambda: down_cache
+    app.dependency_overrides[get_stats_repository] = lambda: fake_stats_repo
     transport = httpx.ASGITransport(app=app)
     try:
         async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
