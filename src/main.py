@@ -56,6 +56,7 @@ app = FastAPI(
 async def request_context_middleware(request: Request, call_next) -> Response:
     incoming_id = request.headers.get("X-Request-ID", "")
     request_id = incoming_id if _SAFE_REQUEST_ID_RE.match(incoming_id) else uuid.uuid4().hex
+    request.state.request_id = request_id
     started = time.perf_counter()
 
     try:

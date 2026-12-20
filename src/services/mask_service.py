@@ -1,6 +1,7 @@
 import asyncio
+from collections import Counter
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Generic, TypeVar
 
 from src.cache.mask_cache import (
@@ -32,6 +33,11 @@ class MaskOperationOutput(Generic[T]):
     payload: T
     rules_snapshot: RuleSnapshot
     cache_status: CacheStatus = "BYPASS"
+    entity_counts: dict[str, int] = field(default_factory=dict)
+
+
+def _count_entities(entities: list[MaskedEntityResult]) -> dict[str, int]:
+    return dict(Counter(entity.entity_type.value for entity in entities))
 
 
 def _serialize_entities(
@@ -88,16 +94,17 @@ class MaskService:
 
         if can_use_cache and self.response_cache is not None:
             cache_key = build_mask_cache_key(request, snapshot.version)
-            cached_payload = await self.response_cache.get_text(cache_key)
-            if cached_payload is not None:
+            cached_entry = await self.response_cache.get_text(cache_key)
+            if cached_entry is not None:
                 elapsed_ms = round((time.perf_counter() - start_time) * 1000, 3)
-                payload = cached_payload.model_copy(
+                payload = cached_entry.payload.model_copy(
                     update={"cached": True, "processing_time_ms": elapsed_ms}
                 )
                 return MaskOperationOutput(
                     payload=payload,
                     rules_snapshot=snapshot,
                     cache_status="HIT",
+                    entity_counts=dict(cached_entry.entity_counts),
                 )
         elif self.response_cache is not None:
             self.response_cache.record_bypass()
@@ -114,6 +121,7 @@ class MaskService:
         else:
             result = masker.mask_text(request.text, entity_types=entity_types)
 
+        entity_counts = _count_entities(result.entities)
         elapsed_ms = round((time.perf_counter() - start_time) * 1000, 3)
         payload = MaskResponse(
             masked_text=result.masked_text,
@@ -125,13 +133,14 @@ class MaskService:
 
         cache_status: CacheStatus = "BYPASS"
         if can_use_cache and cache_key is not None and self.response_cache is not None:
-            await self.response_cache.set_text(cache_key, payload)
+            await self.response_cache.set_text(cache_key, payload, entity_counts)
             cache_status = "MISS"
 
         return MaskOperationOutput(
             payload=payload,
             rules_snapshot=snapshot,
             cache_status=cache_status,
+            entity_counts=entity_counts,
         )
 
     async def mask_batch(self, request: BatchMaskRequest) -> MaskOperationOutput[BatchMaskResponse]:
@@ -142,16 +151,17 @@ class MaskService:
 
         if can_use_cache and self.response_cache is not None:
             cache_key = build_batch_cache_key(request, snapshot.version)
-            cached_payload = await self.response_cache.get_batch(cache_key)
-            if cached_payload is not None:
+            cached_entry = await self.response_cache.get_batch(cache_key)
+            if cached_entry is not None:
                 elapsed_ms = round((time.perf_counter() - start_time) * 1000, 3)
-                payload = cached_payload.model_copy(
+                payload = cached_entry.payload.model_copy(
                     update={"cached": True, "processing_time_ms": elapsed_ms}
                 )
                 return MaskOperationOutput(
                     payload=payload,
                     rules_snapshot=snapshot,
                     cache_status="HIT",
+                    entity_counts=dict(cached_entry.entity_counts),
                 )
         elif self.response_cache is not None:
             self.response_cache.record_bypass()
@@ -173,8 +183,10 @@ class MaskService:
 
         results: list[BatchMaskItemResponse] = []
         total_entities = 0
+        batch_counts: Counter[str] = Counter()
         for res in raw_results:
             total_entities += len(res.entities)
+            batch_counts.update(entity.entity_type.value for entity in res.entities)
             results.append(
                 BatchMaskItemResponse(
                     masked_text=res.masked_text,
@@ -183,6 +195,7 @@ class MaskService:
                 )
             )
 
+        entity_counts = dict(batch_counts)
         elapsed_ms = round((time.perf_counter() - start_time) * 1000, 3)
         payload = BatchMaskResponse(
             results=results,
@@ -193,11 +206,12 @@ class MaskService:
 
         cache_status: CacheStatus = "BYPASS"
         if can_use_cache and cache_key is not None and self.response_cache is not None:
-            await self.response_cache.set_batch(cache_key, payload)
+            await self.response_cache.set_batch(cache_key, payload, entity_counts)
             cache_status = "MISS"
 
         return MaskOperationOutput(
             payload=payload,
             rules_snapshot=snapshot,
             cache_status=cache_status,
+            entity_counts=entity_counts,
         )

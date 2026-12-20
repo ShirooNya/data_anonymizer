@@ -1,9 +1,11 @@
+from collections import Counter
+from collections.abc import Callable
 import hashlib
 import json
 import logging
 from typing import Literal, TypeVar
 
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, Field, ValidationError
 from redis.exceptions import RedisError
 
 from src.cache.redis_client import RedisClientProtocol
@@ -18,7 +20,33 @@ logger = logging.getLogger(__name__)
 
 CacheStatus = Literal["HIT", "MISS", "BYPASS"]
 
-_ModelT = TypeVar("_ModelT", bound=BaseModel)
+
+class CachedMaskEntry(BaseModel):
+    payload: MaskResponse
+    entity_counts: dict[str, int] = Field(default_factory=dict)
+
+
+class CachedBatchEntry(BaseModel):
+    payload: BatchMaskResponse
+    entity_counts: dict[str, int] = Field(default_factory=dict)
+
+
+_EntryT = TypeVar("_EntryT", CachedMaskEntry, CachedBatchEntry)
+_PayloadT = TypeVar("_PayloadT", MaskResponse, BatchMaskResponse)
+
+
+def _infer_text_entity_counts(payload: MaskResponse) -> dict[str, int]:
+    if not payload.entities:
+        return {}
+    return dict(Counter(entity.type.value for entity in payload.entities))
+
+
+def _infer_batch_entity_counts(payload: BatchMaskResponse) -> dict[str, int]:
+    counts: Counter[str] = Counter()
+    for item in payload.results:
+        if item.entities:
+            counts.update(entity.type.value for entity in item.entities)
+    return dict(counts)
 
 
 def _hash_canonical_payload(payload: dict[str, object]) -> str:
@@ -91,7 +119,13 @@ class MaskResponseCache:
     def record_bypass(self) -> None:
         self._bypasses += 1
 
-    async def _get_model(self, key: str, model_cls: type[_ModelT]) -> _ModelT | None:
+    async def _get_entry(
+        self,
+        key: str,
+        entry_cls: type[_EntryT],
+        legacy_cls: type[_PayloadT],
+        infer_counts: Callable[[_PayloadT], dict[str, int]],
+    ) -> _EntryT | None:
         if not self.enabled or self._client is None:
             return None
 
@@ -110,14 +144,22 @@ class MaskResponseCache:
             return None
 
         try:
-            parsed = model_cls.model_validate_json(raw)
-        except (ValidationError, ValueError) as exc:
-            self._errors += 1
-            logger.warning(
-                "Cached payload failed schema validation; ignoring entry",
-                extra={"error_type": type(exc).__name__, "cache_operation": "get"},
+            parsed = entry_cls.model_validate_json(raw)
+        except (ValidationError, ValueError):
+            # Обратная совместимость со старыми записями Redis без обёртки entity_counts
+            try:
+                legacy_payload = legacy_cls.model_validate_json(raw)
+            except (ValidationError, ValueError) as exc:
+                self._errors += 1
+                logger.warning(
+                    "Cached payload failed schema validation; ignoring entry",
+                    extra={"error_type": type(exc).__name__, "cache_operation": "get"},
+                )
+                return None
+            parsed = entry_cls(
+                payload=legacy_payload,
+                entity_counts=infer_counts(legacy_payload),
             )
-            return None
 
         self._hits += 1
         return parsed
@@ -137,17 +179,48 @@ class MaskResponseCache:
             return False
         return True
 
-    async def get_text(self, key: str) -> MaskResponse | None:
-        return await self._get_model(key, MaskResponse)
+    async def get_text(self, key: str) -> CachedMaskEntry | None:
+        return await self._get_entry(
+            key, CachedMaskEntry, MaskResponse, _infer_text_entity_counts
+        )
 
-    async def set_text(self, key: str, payload: MaskResponse) -> bool:
-        return await self._set_model(key, payload)
+    async def set_text(
+        self,
+        key: str,
+        payload: MaskResponse,
+        entity_counts: dict[str, int] | None = None,
+    ) -> bool:
+        # Храним entity_counts рядом с ответом, чтобы не терять разбивку при return_metadata=False и HIT
+        counts = (
+            dict(entity_counts)
+            if entity_counts is not None
+            else _infer_text_entity_counts(payload)
+        )
+        return await self._set_model(
+            key,
+            CachedMaskEntry(payload=payload, entity_counts=counts),
+        )
 
-    async def get_batch(self, key: str) -> BatchMaskResponse | None:
-        return await self._get_model(key, BatchMaskResponse)
+    async def get_batch(self, key: str) -> CachedBatchEntry | None:
+        return await self._get_entry(
+            key, CachedBatchEntry, BatchMaskResponse, _infer_batch_entity_counts
+        )
 
-    async def set_batch(self, key: str, payload: BatchMaskResponse) -> bool:
-        return await self._set_model(key, payload)
+    async def set_batch(
+        self,
+        key: str,
+        payload: BatchMaskResponse,
+        entity_counts: dict[str, int] | None = None,
+    ) -> bool:
+        counts = (
+            dict(entity_counts)
+            if entity_counts is not None
+            else _infer_batch_entity_counts(payload)
+        )
+        return await self._set_model(
+            key,
+            CachedBatchEntry(payload=payload, entity_counts=counts),
+        )
 
     async def ping(self) -> bool:
         if not self.enabled or self._client is None:
