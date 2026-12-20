@@ -74,12 +74,13 @@ async def test_mask_response_cache_set_get_and_ttl_expiration():
     )
 
     assert await cache.get_text("k1") is None
-    assert await cache.set_text("k1", payload) is True
+    assert await cache.set_text("k1", payload, entity_counts={"EMAIL": 1}) is True
     assert fake_redis.last_ttl["k1"] == 60
 
     hit = await cache.get_text("k1")
     assert hit is not None
-    assert hit.masked_text == "a***@gmail.com"
+    assert hit.payload.masked_text == "a***@gmail.com"
+    assert hit.entity_counts == {"EMAIL": 1}
 
     # Сдвигаем время за границу TTL — запись должна протухнуть
     now += 61.0
@@ -100,11 +101,12 @@ async def test_mask_response_cache_batch_roundtrip():
         processing_time_ms=2.5,
     )
 
-    assert await cache.set_batch("b1", batch) is True
+    assert await cache.set_batch("b1", batch, entity_counts={"EMAIL": 1}) is True
     loaded = await cache.get_batch("b1")
     assert loaded is not None
-    assert loaded.total_detected_entities == 1
-    assert loaded.results[0].masked_text == "a***@gmail.com"
+    assert loaded.payload.total_detected_entities == 1
+    assert loaded.payload.results[0].masked_text == "a***@gmail.com"
+    assert loaded.entity_counts == {"EMAIL": 1}
 
 
 async def test_mask_response_cache_fail_open_on_redis_error_and_corrupted_json():
