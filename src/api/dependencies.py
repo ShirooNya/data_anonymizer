@@ -5,9 +5,13 @@ from src.cache.mask_cache import MaskResponseCache
 from src.core.config import settings
 from src.db.session import async_session_factory, get_db
 from src.repositories.stats_repository import PostgresStatsRepository, StatsRepository
+from src.repositories.task_repository import PostgresTaskRepository, TaskRepository
+from src.queue.rabbitmq import RabbitMQPublisher, TaskQueuePublisher
 from src.services.mask_service import MaskService
 from src.services.rule_service import RuleService
 from src.services.stats_service import StatsService
+from src.services.task_service import TaskService
+from src.storage.file_storage import FileStorage, LocalFileStorage
 
 
 def get_rule_service(db: AsyncSession = Depends(get_db)) -> RuleService:
@@ -41,3 +45,31 @@ def get_stats_service(
     repository: StatsRepository = Depends(get_stats_repository),
 ) -> StatsService:
     return StatsService(repository)
+
+
+def get_task_repository() -> TaskRepository:
+    return PostgresTaskRepository(async_session_factory)
+
+
+def get_file_storage() -> FileStorage:
+    return LocalFileStorage(settings.task_storage_dir)
+
+
+def get_task_publisher(request: Request) -> TaskQueuePublisher:
+    publisher = getattr(request.app.state, "task_publisher", None)
+    if publisher is not None:
+        return publisher
+    return RabbitMQPublisher(settings)
+
+
+def get_task_service(
+    repository: TaskRepository = Depends(get_task_repository),
+    storage: FileStorage = Depends(get_file_storage),
+    publisher: TaskQueuePublisher = Depends(get_task_publisher),
+) -> TaskService:
+    return TaskService(
+        repository=repository,
+        storage=storage,
+        publisher=publisher,
+        cfg=settings,
+    )
