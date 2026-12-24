@@ -11,6 +11,7 @@ alembic>=1.13.0
 
 # Кэш и очередь
 redis>=5.0.3
+aio-pika>=9.4.0
 celery>=5.3.6         
 kombu>=5.3.5
 
