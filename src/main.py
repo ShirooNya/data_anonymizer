@@ -17,6 +17,7 @@ from src.core.config import settings
 from src.core.logging import setup_logging
 from src.db.session import engine, get_db
 from src.engine.loader import rule_cache
+from src.queue.rabbitmq import RabbitMQPublisher
 
 setup_logging(settings.log_level)
 logger = logging.getLogger(__name__)
@@ -34,9 +35,13 @@ async def lifespan(app_instance: FastAPI) -> AsyncIterator[None]:
         ttl_seconds=settings.mask_cache_ttl_seconds,
         enabled=settings.mask_cache_enabled,
     )
+    task_publisher = RabbitMQPublisher(settings)
+    app_instance.state.task_publisher = task_publisher
     try:
         yield
     finally:
+        await task_publisher.close()
+        app_instance.state.task_publisher = None
         await close_redis_client(redis_client)
         app_instance.state.redis = None
         app_instance.state.mask_cache = None

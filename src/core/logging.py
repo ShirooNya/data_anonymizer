@@ -22,6 +22,14 @@ _ALLOWED_EXTRA_FIELDS = frozenset({
     "cache_status",
     "cache_operation",
     "operation_type",
+    "task_id",
+    "task_status",
+    "file_ext",
+    "file_size_bytes",
+    "progress",
+    "queue_name",
+    "total_entities",
+    "error_code",
 })
 
 
