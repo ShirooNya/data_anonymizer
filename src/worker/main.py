@@ -190,10 +190,6 @@ async def run_worker() -> None:
         cfg=settings,
     )
 
-    connection = await aio_pika.connect_robust(
-        settings.rabbitmq_url,
-        timeout=settings.rabbitmq_connect_timeout,
-    )
     stop_event = asyncio.Event()
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGINT, signal.SIGTERM):
@@ -201,6 +197,29 @@ async def run_worker() -> None:
             loop.add_signal_handler(sig, stop_event.set)
         except NotImplementedError:
             pass
+
+    connection = None
+    while not stop_event.is_set():
+        try:
+            connection = await aio_pika.connect_robust(
+                settings.rabbitmq_url,
+                timeout=settings.rabbitmq_connect_timeout,
+            )
+            break
+        except Exception as exc:
+            logger.warning(
+                "RabbitMQ unavailable on worker startup; retrying in 2s",
+                extra={"error_type": type(exc).__name__, "queue_name": settings.rabbitmq_queue},
+            )
+            try:
+                await asyncio.wait_for(stop_event.wait(), timeout=2.0)
+            except TimeoutError:
+                pass
+
+    if connection is None:
+        await engine.dispose()
+        logger.info("Stopped Data Anonymizer Worker before broker connection")
+        return
 
     try:
         channel = await connection.channel()
