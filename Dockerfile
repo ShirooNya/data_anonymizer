@@ -14,7 +14,8 @@ COPY migrations ./migrations
 COPY src ./src
 
 RUN useradd --create-home --shell /bin/false appuser \
-    && chown -R appuser:appuser /app
+    && mkdir -p /data/tasks \
+    && chown -R appuser:appuser /app /data/tasks
 
 USER appuser
 
